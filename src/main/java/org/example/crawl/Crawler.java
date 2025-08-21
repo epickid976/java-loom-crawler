@@ -16,7 +16,14 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Queue;
+import java.util.Set;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 public class Crawler {
     private final Duration timeout;
 
@@ -24,63 +31,82 @@ public class Crawler {
         this.timeout = timeout;
     }
 
+    public static class Options {
+        public boolean sameHostOnly = false;
+        public int maxPages = Integer.MAX_VALUE;
+        public int maxConcurrency = 200; // cap in-flight tasks
+        public long maxBytes = 2_000_000; // 2MB body cap (heuristic via Content-Length)
+    }
+
     /** Breadth-first crawl starting at seed, up to maxDepth levels (0 = only seed). */
     public void crawlBreadthFirst(String seed, int maxDepth, Connection conn) throws Exception {
-        // Loom-friendly: blocking HttpClient + virtual-thread-per-task executor
+        crawlBreadthFirst(seed, maxDepth, conn, new Options());
+    }
+
+    /** Breadth-first crawl with options. */
+    public void crawlBreadthFirst(String seed, int maxDepth, Connection conn, Options options) throws Exception {
+        var client = HttpClient.newBuilder()
+                .connectTimeout(timeout)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+
+        Queue<String> frontier = new ArrayDeque<>();
+        Set<String> visited = ConcurrentHashMap.newKeySet();
+        AtomicInteger pagesStored = new AtomicInteger(0);
+
+        String normalizedSeed = normalizeUrl(seed);
+        if (normalizedSeed == null) return;
+
+        frontier.add(normalizedSeed);
+        visited.add(normalizedSeed);
+        String seedHost = hostOf(normalizedSeed);
+
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var client = HttpClient.newBuilder()
-                    .executor(executor)
-                    .connectTimeout(timeout)
-                    .followRedirects(HttpClient.Redirect.NORMAL)
-                    .build();
-
-            Queue<String> frontier = new ArrayDeque<>();
-            Set<String> visited = ConcurrentHashMap.newKeySet();
-
-            String normalizedSeed = normalizeUrl(seed);
-            if (normalizedSeed == null) return;
-
-            frontier.add(normalizedSeed);
-            visited.add(normalizedSeed);
-
+            Semaphore concurrencyGate = new Semaphore(Math.max(1, options.maxConcurrency));
             for (int depth = 0; depth <= maxDepth; depth++) {
-                int levelSize = frontier.size();
-                if (levelSize == 0) break;
+                if (frontier.isEmpty()) break;
 
-                // process one BFS level
+                var nextFrontier = new ConcurrentLinkedQueue<String>();
+                int levelSize = frontier.size();
+                List<Future<?>> futures = new ArrayList<>(levelSize);
+
                 for (int i = 0; i < levelSize; i++) {
                     String url = frontier.poll();
                     if (url == null) continue;
 
-                    // submit each fetch to a virtual thread
-                    executor.submit(() -> {
+                    int finalDepth = depth;
+                    futures.add(executor.submit(() -> {
                         try {
-                            fetchParseStore(url, client, conn, (foundUrl) -> {
-                                String norm = normalizeUrl(foundUrl);
-                                if (norm != null && visited.add(norm)) {
-                                    // Only enqueue for NEXT depth if we haven’t exceeded it
-                                    // We can't directly add to frontier for this level; collect and add after level finishes.
-                                    synchronized (frontier) {
-                                        frontier.add(norm);
+                            // Respect maxPages budget
+                            if (pagesStored.get() >= options.maxPages) return;
+
+                            concurrencyGate.acquire();
+                            try {
+                                fetchParseStore(url, client, conn, options, foundUrl -> {
+                                    if (finalDepth >= maxDepth) return;
+                                    String norm = normalizeUrl(foundUrl);
+                                    if (norm == null) return;
+                                    if (options.sameHostOnly && !hostEquals(seedHost, hostOf(norm))) return;
+                                    if (visited.add(norm)) {
+                                        nextFrontier.add(norm);
                                     }
-                                }
-                            });
-                        } catch (Exception e) {
-                            // keep crawling other pages
-                        }
-                    });
+                                }, pagesStored);
+                            } finally {
+                                concurrencyGate.release();
+                            }
+                        } catch (Exception ignored) { /* swallow per-page errors */ }
+                    }));
                 }
 
-                // Let all tasks submitted for this level complete before proceeding to the next depth.
-                // newVirtualThreadPerTaskExecutor() doesn't give us a convenient await; do a cheap barrier:
-                executor.shutdown();
-                // Re-open a new executor for the next level (simple and clear)
-                if (depth < maxDepth) {
-                    // Wait for current tasks to finish
-                    while (!executor.isTerminated()) {
-                        Thread.sleep(5);
-                    }
+                // barrier: wait for all tasks in this level
+                for (Future<?> f : futures) {
+                    try { f.get(); } catch (ExecutionException | InterruptedException ignored) { }
                 }
+
+                frontier = new ArrayDeque<>(nextFrontier);
+                // Observability: simple level summary
+                System.out.printf("Depth %d complete. Visited=%d, Next=%d%n", depth, pagesStored.get(), frontier.size());
+                if (pagesStored.get() >= options.maxPages) break;
             }
         }
     }
@@ -89,7 +115,9 @@ public class Crawler {
     private void fetchParseStore(String url,
                                  HttpClient client,
                                  Connection conn,
-                                 java.util.function.Consumer<String> onLinkFound) throws Exception {
+                                 Options options,
+                                 java.util.function.Consumer<String> onLinkFound,
+                                 AtomicInteger pagesStored) throws Exception {
 
         var req = HttpRequest.newBuilder(URI.create(url))
                 .GET()
@@ -101,6 +129,12 @@ public class Crawler {
         if (resp.statusCode() / 100 != 2) {
             return; // skip non-2xx
         }
+        // Content-type filter
+        String contentType = resp.headers().firstValue("content-type").orElse("").toLowerCase();
+        if (!contentType.contains("text/html")) return;
+        // Simple size guard based on Content-Length
+        long contentLength = resp.headers().firstValueAsLong("content-length").orElse(-1);
+        if (contentLength > 0 && contentLength > options.maxBytes) return;
 
         String html = resp.body();
         Document doc = Jsoup.parse(html, url);
@@ -108,8 +142,12 @@ public class Crawler {
         String text = doc.text();
         int wordCount = text.isEmpty() ? 0 : text.split("\\s+").length;
 
+        // Print a concise line per successfully fetched page
+        System.out.printf("Fetched: %s [%s] (%d words)%n", title, url, wordCount);
+
         // Store/Upsert
-        Database.upsertPage(conn, url, title, wordCount);
+        Database.upsertPage(conn, url, title, text, wordCount);
+        pagesStored.incrementAndGet();
 
         // Discover links
         Elements anchors = doc.select("a[href]");
@@ -140,5 +178,14 @@ public class Crawler {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static String hostOf(String url) {
+        try { return URI.create(url).getHost(); } catch (Exception e) { return null; }
+    }
+
+    private static boolean hostEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        return a.equalsIgnoreCase(b);
     }
 }
